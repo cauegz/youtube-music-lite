@@ -40,7 +40,28 @@ Certifique-se de ter os binários abaixo instalados no `PATH` do sistema (ou col
 
 ---
 
-## 🚀 Como Compilar e Executar
+## 🚀 Instalação Rápida
+
+> **Nota sobre dependências:** o instalador não embute `mpv` nem `yt-dlp`. Ambos os instaladores verificam se eles já existem no `PATH` e oferecem/executam a instalação automática via `winget` (Windows) ou gerenciador de pacotes da distribuição (Linux).
+
+### Windows (Instalador Clássico)
+1. Baixe o instalador `ytm-lite-setup-*.exe` na página de [Releases](https://github.com/cauegz/youtube-music-lite/releases) e siga o assistente.
+2. Para gerar o instalador `.exe` a partir do código-fonte (usando [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+   ```powershell
+   cargo build --release
+   iscc packaging\windows\ytm-lite.iss
+   ```
+   O instalador será gerado em `target\installer\ytm-lite-setup-0.1.0-win64.exe`.
+
+### Linux (`.sh`)
+Instale o binário mais recente da Release, o ícone, o atalho de menu (`.desktop`) e as dependências (`mpv` e `yt-dlp`) com um comando:
+```bash
+curl -fsSL https://raw.githubusercontent.com/cauegz/youtube-music-lite/main/install.sh | bash
+```
+
+---
+
+## 🛠️ Como Compilar Manualmente
 
 ```bash
 # Modo de desenvolvimento

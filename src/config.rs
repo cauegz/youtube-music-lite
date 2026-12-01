@@ -129,11 +129,101 @@ pub fn auto_detect_cookies(
 /// Descobre um binário externo seguindo a ordem:
 /// 1. `override_path` explícito (se existente e arquivo válido);
 /// 2. diretório do executável (`<exe_dir>/<name>[.exe]`);
-/// 3. diretórios listados na variável `PATH`.
+/// 3. diretórios listados na variável `PATH`;
+/// 4. no Windows, locais padrão de gerenciadores de pacotes (`WinGet`, `Scoop`, `Chocolatey`, `Program Files`).
 pub fn resolve_binary(name: &str, override_path: Option<&str>) -> Option<PathBuf> {
     let exe_dir = current_exe_dir();
     let path_var = std::env::var_os("PATH");
-    resolve_binary_in(name, override_path, exe_dir.as_deref(), path_var.as_deref())
+    if let Some(found) =
+        resolve_binary_in(name, override_path, exe_dir.as_deref(), path_var.as_deref())
+    {
+        return Some(found);
+    }
+
+    #[cfg(windows)]
+    {
+        let bin_name = binary_filename(name);
+        let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let program_data = std::env::var_os("ProgramData").map(PathBuf::from);
+        let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        return find_binary_in_windows_roots(
+            &bin_name,
+            local_appdata.as_deref(),
+            user_profile.as_deref(),
+            program_data.as_deref(),
+            program_files.as_deref(),
+        );
+    }
+
+    #[cfg(not(windows))]
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_binary_in_windows_roots(
+    bin_name: &str,
+    local_appdata: Option<&Path>,
+    user_profile: Option<&Path>,
+    program_data: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(local) = local_appdata {
+        let winget_root = local.join("Microsoft").join("WinGet");
+        let link_candidate = winget_root.join("Links").join(bin_name);
+        if link_candidate.is_file() {
+            return Some(link_candidate);
+        }
+
+        let packages_dir = winget_root.join("Packages");
+        if let Ok(entries) = fs::read_dir(&packages_dir) {
+            for entry in entries.flatten() {
+                let pkg_path = entry.path();
+                if !pkg_path.is_dir() {
+                    continue;
+                }
+                let direct = pkg_path.join(bin_name);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+                if let Ok(sub_entries) = fs::read_dir(&pkg_path) {
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        if sub_path.is_dir() {
+                            let nested = sub_path.join(bin_name);
+                            if nested.is_file() {
+                                return Some(nested);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(profile) = user_profile {
+        let scoop_shim = profile.join("scoop").join("shims").join(bin_name);
+        if scoop_shim.is_file() {
+            return Some(scoop_shim);
+        }
+    }
+
+    if let Some(pdata) = program_data {
+        let choco_bin = pdata.join("chocolatey").join("bin").join(bin_name);
+        if choco_bin.is_file() {
+            return Some(choco_bin);
+        }
+    }
+
+    let stem = bin_name.strip_suffix(".exe").unwrap_or(bin_name);
+    if let Some(pf) = program_files {
+        let pf_candidate = pf.join(stem).join(bin_name);
+        if pf_candidate.is_file() {
+            return Some(pf_candidate);
+        }
+    }
+
+    None
 }
 
 fn binary_filename(name: &str) -> String {
@@ -883,6 +973,38 @@ mod tests {
             Some(joined_path.as_os_str()),
         );
         assert_eq!(found_override, Some(override_bin));
+    }
+
+    #[test]
+    fn find_binary_in_windows_roots_detects_winget_and_scoop() {
+        let root = TempDirGuard::new("win_roots");
+        let local = root.path().join("LocalAppData");
+        let profile = root.path().join("UserProfile");
+        let winget_links = local.join("Microsoft").join("WinGet").join("Links");
+        let winget_pkg = local
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages")
+            .join("mpv-player.mpv-CI.MSVC_test");
+        let scoop_shims = profile.join("scoop").join("shims");
+
+        fs::create_dir_all(&winget_links).expect("links dir");
+        fs::create_dir_all(&winget_pkg).expect("pkg dir");
+        fs::create_dir_all(&scoop_shims).expect("scoop dir");
+
+        let ytdlp_link = winget_links.join("yt-dlp.exe");
+        let mpv_pkg = winget_pkg.join("mpv.exe");
+        fs::write(&ytdlp_link, b"yt-dlp").expect("write ytdlp");
+        fs::write(&mpv_pkg, b"mpv").expect("write mpv");
+
+        assert_eq!(
+            find_binary_in_windows_roots("yt-dlp.exe", Some(&local), Some(&profile), None, None),
+            Some(ytdlp_link)
+        );
+        assert_eq!(
+            find_binary_in_windows_roots("mpv.exe", Some(&local), Some(&profile), None, None),
+            Some(mpv_pkg)
+        );
     }
 
     #[test]
