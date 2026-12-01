@@ -29,11 +29,6 @@ pub fn init(data_dir: &Path) {
     });
 }
 
-/// Retorna o caminho do arquivo de log ativo, se inicializado.
-pub fn log_path() -> Option<&'static Path> {
-    LOGGER.get().map(|state| state.path.as_path())
-}
-
 pub fn info(message: &str) {
     write_entry("INFO", message);
 }

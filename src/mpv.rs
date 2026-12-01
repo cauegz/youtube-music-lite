@@ -72,12 +72,6 @@ impl MpvClient {
             .await
     }
 
-    /// Define explicitamente o estado de pausa.
-    pub async fn set_pause(&self, paused: bool) -> Result<(), String> {
-        self.send_command(&[json!("set_property"), json!("pause"), json!(paused)])
-            .await
-    }
-
     /// Alterna entre pausado e reproduzindo.
     pub async fn toggle_pause(&self) -> Result<(), String> {
         self.send_command(&[json!("cycle"), json!("pause")]).await
@@ -298,7 +292,12 @@ pub fn build_mpv_args(
     let mut args = vec![
         "--no-config".to_string(),
         "--no-video".to_string(),
+        "--audio-display=no".to_string(),
+        "--terminal=no".to_string(),
         "--idle=yes".to_string(),
+        "--cache=yes".to_string(),
+        "--demuxer-max-bytes=8MiB".to_string(),
+        "--demuxer-max-back-bytes=2MiB".to_string(),
         "--ytdl-format=bestaudio".to_string(),
         format!("--input-ipc-server={ipc_path}"),
         format!("--volume={clamped_volume:.0}"),
@@ -425,7 +424,12 @@ mod tests {
         );
         assert!(args_none.contains(&"--no-config".to_string()));
         assert!(args_none.contains(&"--no-video".to_string()));
+        assert!(args_none.contains(&"--audio-display=no".to_string()));
+        assert!(args_none.contains(&"--terminal=no".to_string()));
         assert!(args_none.contains(&"--idle=yes".to_string()));
+        assert!(args_none.contains(&"--cache=yes".to_string()));
+        assert!(args_none.contains(&"--demuxer-max-bytes=8MiB".to_string()));
+        assert!(args_none.contains(&"--demuxer-max-back-bytes=2MiB".to_string()));
         assert!(args_none.contains(&"--ytdl-format=bestaudio".to_string()));
         assert!(args_none.contains(&r"--input-ipc-server=\\.\pipe\ytm_lite_ipc".to_string()));
         assert!(args_none.contains(&"--volume=100".to_string()));

@@ -23,6 +23,8 @@ enum TaskResult {
     LibrarySynced(Result<AppCache, String>),
     PlaylistLoaded(Result<Playlist, String>),
     SearchCompleted(Result<Vec<Track>, String>),
+    DownloadProgress(String),
+    DownloadFinished(Result<PathBuf, String>),
 }
 
 struct BackendContext {
@@ -181,17 +183,32 @@ async fn play_at_index(
         return;
     };
 
-    let url = track.watch_url();
+    let local_path = config::find_downloaded_track(&track.id, &track.title);
+    let target = match &local_path {
+        Some(path) => {
+            logger::info(&format!(
+                "Reproduzindo faixa baixada localmente: '{}'",
+                path.display()
+            ));
+            path.to_string_lossy().into_owned()
+        }
+        None => track.watch_url(),
+    };
+    let status_msg = if local_path.is_some() {
+        format!("Abrindo arquivo local '{}'...", track.title)
+    } else {
+        format!("Carregando '{}'...", track.title)
+    };
     emit_ui(
         ui_tx,
         ctx,
         UiEvent::BusyStateChanged {
             busy: true,
-            message: Some(format!("Carregando '{}'...", track.title)),
+            message: Some(status_msg),
         },
     );
 
-    if let Err(err) = client.load_file(&url).await {
+    if let Err(err) = client.load_file(&target).await {
         emit_ui(
             ui_tx,
             ctx,
@@ -207,7 +224,7 @@ async fn play_at_index(
     state.current_index = Some(index);
     state.last_position = 0.0;
     state.last_duration = track.duration_secs.unwrap_or(0.0);
-    emit_ui(ui_tx, ctx, UiEvent::PlaybackStarted { track, index });
+    emit_ui(ui_tx, ctx, UiEvent::PlaybackStarted { track });
 }
 
 async fn backend_worker(
@@ -274,6 +291,37 @@ async fn backend_worker(
                             let res = ytdlp::fetch_playlist(&ytdlp_path, &cookies, &url, is_manual).await;
                             let _ = tx.send(TaskResult::PlaylistLoaded(res));
                         });
+                    }
+                    AppCommand::DownloadPlaylist { url, title } => {
+                        let Some(ytdlp_path) = state.ytdlp_path.clone() else {
+                            emit_ui(&ui_tx, &ctx, UiEvent::Error("Binário 'yt-dlp' não encontrado no sistema.".to_string()));
+                            continue;
+                        };
+                        let cookies = state.config.cookies_mode();
+                        let tx = task_tx.clone();
+                        active_tasks += 1;
+                        emit_ui(&ui_tx, &ctx, UiEvent::BusyStateChanged {
+                            busy: true,
+                            message: Some(format!("Baixando '{title}'...")),
+                        });
+                        tokio::spawn(async move {
+                            let progress_tx = tx.clone();
+                            let res = ytdlp::download_playlist(
+                                &ytdlp_path,
+                                &cookies,
+                                &url,
+                                &title,
+                                move |msg| {
+                                    let _ = progress_tx.send(TaskResult::DownloadProgress(msg));
+                                },
+                            )
+                            .await;
+                            let _ = tx.send(TaskResult::DownloadFinished(res));
+                        });
+                    }
+                    AppCommand::RefreshDownloads => {
+                        let tracks = config::list_downloaded_tracks();
+                        emit_ui(&ui_tx, &ctx, UiEvent::DownloadsLoaded(tracks));
                     }
                     AppCommand::SearchYtm(query) => {
                         let Some(ytdlp_path) = state.ytdlp_path.clone() else {
@@ -380,6 +428,13 @@ async fn backend_worker(
                 let Some(result) = maybe_task else {
                     continue;
                 };
+                if let TaskResult::DownloadProgress(msg) = result {
+                    emit_ui(&ui_tx, &ctx, UiEvent::BusyStateChanged {
+                        busy: true,
+                        message: Some(msg),
+                    });
+                    continue;
+                }
                 active_tasks = active_tasks.saturating_sub(1);
                 if active_tasks == 0 && !loading_track {
                     emit_ui(&ui_tx, &ctx, UiEvent::BusyStateChanged { busy: false, message: None });
@@ -427,6 +482,19 @@ async fn backend_worker(
                         emit_ui(&ui_tx, &ctx, UiEvent::SearchResults(tracks));
                     }
                     TaskResult::SearchCompleted(Err(err)) => {
+                        emit_ui(&ui_tx, &ctx, UiEvent::Error(err));
+                    }
+                    TaskResult::DownloadProgress(_) => {}
+                    TaskResult::DownloadFinished(Ok(dir)) => {
+                        let tracks = config::list_downloaded_tracks();
+                        emit_ui(&ui_tx, &ctx, UiEvent::DownloadsLoaded(tracks));
+                        emit_ui(
+                            &ui_tx,
+                            &ctx,
+                            UiEvent::Notice(format!("Download concluído em: {}", dir.display())),
+                        );
+                    }
+                    TaskResult::DownloadFinished(Err(err)) => {
                         emit_ui(&ui_tx, &ctx, UiEvent::Error(err));
                     }
                 }
@@ -512,6 +580,8 @@ async fn backend_worker(
 
 fn main() -> eframe::Result {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
         .enable_all()
         .build()
     {
@@ -607,7 +677,15 @@ fn main() -> eframe::Result {
         mpv_event_tx,
     );
 
-    let app = YtmLiteApp::new(cmd_tx, ui_rx, &cfg, &cache, startup_notice);
+    let downloaded_tracks = config::list_downloaded_tracks();
+    let app = YtmLiteApp::new(
+        cmd_tx,
+        ui_rx,
+        &cfg,
+        &cache,
+        downloaded_tracks,
+        startup_notice,
+    );
 
     let backend_ctx = BackendContext {
         data_dir,

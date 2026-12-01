@@ -152,6 +152,8 @@ pub struct AppCache {
 pub enum AppCommand {
     SyncLibrary,
     LoadPlaylist { url: String, is_manual: bool },
+    DownloadPlaylist { url: String, title: String },
+    RefreshDownloads,
     SearchYtm(String),
     PlayTrack { tracks: Vec<Track>, index: usize },
     TogglePause,
@@ -170,12 +172,14 @@ pub enum AppCommand {
 pub enum UiEvent {
     LibraryLoaded(Vec<Playlist>),
     PlaylistLoaded(Playlist),
+    DownloadsLoaded(Vec<Track>),
     SearchResults(Vec<Track>),
-    PlaybackStarted { track: Track, index: usize },
+    PlaybackStarted { track: Track },
     PlaybackStateChanged { paused: bool },
     ProgressUpdated { position: f64, duration: f64 },
     PlaybackStopped,
     BusyStateChanged { busy: bool, message: Option<String> },
+    Notice(String),
     Error(String),
 }
 

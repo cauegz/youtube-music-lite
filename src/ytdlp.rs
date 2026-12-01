@@ -1,13 +1,13 @@
 //! Wrapper assíncrono do `yt-dlp` para biblioteca, playlists, busca e cache (Parte 3).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::config;
@@ -167,6 +167,7 @@ fn entry_to_track(entry: RawYtdlpEntry) -> Option<Track> {
     })
 }
 
+#[cfg(test)]
 fn normalize_playlist_url(id: &str, raw_url: Option<String>) -> String {
     if let Some(url) = non_empty_string(raw_url)
         && (url.starts_with("http://") || url.starts_with("https://"))
@@ -178,6 +179,7 @@ fn normalize_playlist_url(id: &str, raw_url: Option<String>) -> String {
 }
 
 /// Faz o parse do JSON retornado pelo `yt-dlp` para a biblioteca de playlists do usuário.
+#[cfg(test)]
 pub fn parse_library_json(json: &str) -> Result<Vec<Playlist>, String> {
     let parsed: RawYtdlpResponse = serde_json::from_str(json)
         .map_err(|err| format!("Falha ao interpretar JSON da biblioteca do yt-dlp: {err}"))?;
@@ -690,6 +692,164 @@ pub async fn sync_library_to_cache(
     Ok(cache)
 }
 
+/// Constrói os argumentos do `yt-dlp` para baixar uma playlist inteira em `bestaudio` nativo.
+pub fn build_download_args(
+    cookies: &CookiesMode,
+    url: &str,
+    output_template: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-f".to_string(),
+        "bestaudio".to_string(),
+        "--yes-playlist".to_string(),
+        "--ignore-errors".to_string(),
+        "--no-overwrites".to_string(),
+        "--newline".to_string(),
+        "--no-warnings".to_string(),
+    ];
+
+    match cookies {
+        CookiesMode::File(path) => {
+            args.push("--extractor-args".to_string());
+            args.push("youtubetab:skip=authcheck".to_string());
+            args.push("--cookies".to_string());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        CookiesMode::Browser(browser) => {
+            args.push("--extractor-args".to_string());
+            args.push("youtubetab:skip=authcheck".to_string());
+            args.push("--cookies-from-browser".to_string());
+            args.push(browser.clone());
+        }
+        CookiesMode::None => {}
+    }
+
+    args.push("-o".to_string());
+    args.push(output_template.to_string());
+    args.push(url.to_string());
+    args
+}
+
+/// Extrai mensagens curtas de progresso a partir de uma linha de `stdout` do `yt-dlp`.
+pub fn parse_download_progress_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("[download] Downloading item ") {
+        return Some(format!("Baixando faixa {rest}..."));
+    }
+    if trimmed.starts_with("[download]") && trimmed.contains('%') {
+        let compact = trimmed.trim_start_matches("[download]").trim();
+        let short: String = compact.chars().take(60).collect();
+        return Some(format!("Baixando: {short}"));
+    }
+    None
+}
+
+/// Baixa uma playlist para `Music/ytm-lite/<playlist_title>` no formato `bestaudio` nativo.
+pub async fn download_playlist(
+    ytdlp_path: &Path,
+    cookies: &CookiesMode,
+    url: &str,
+    playlist_title: &str,
+    mut on_progress: impl FnMut(String),
+) -> Result<PathBuf, String> {
+    let trimmed_url = url.trim();
+    if trimmed_url.is_empty() {
+        return Err("URL da playlist não pode estar vazia.".to_string());
+    }
+
+    if let CookiesMode::File(path) = cookies
+        && !path.exists()
+    {
+        let msg = format!("Arquivo de cookies não encontrado em '{}'.", path.display());
+        logger::error(&msg);
+        return Err(msg);
+    }
+
+    let target_dir = config::resolve_music_download_dir(playlist_title)?;
+    std::fs::create_dir_all(&target_dir).map_err(|err| {
+        let msg = format!(
+            "Não foi possível criar pasta de download '{}': {err}",
+            target_dir.display()
+        );
+        logger::error(&msg);
+        msg
+    })?;
+
+    let output_template = target_dir
+        .join("%(playlist_index)02d - %(title)s [%(id)s].%(ext)s")
+        .to_string_lossy()
+        .into_owned();
+
+    let args = build_download_args(cookies, trimmed_url, &output_template);
+    logger::info(&format!(
+        "Iniciando download de playlist: target='{}' dest='{}' cookies={:?}",
+        trimmed_url,
+        target_dir.display(),
+        cookies
+    ));
+
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        let msg = format!(
+            "Não foi possível iniciar o yt-dlp em '{}': {err}",
+            ytdlp_path.display()
+        );
+        logger::error(&msg);
+        msg
+    })?;
+
+    let stderr_handle = child.stderr.take().map(|mut err_stream| {
+        tokio::spawn(async move {
+            let mut buf = String::new();
+            let _ = err_stream.read_to_string(&mut buf).await;
+            buf
+        })
+    });
+
+    if let Some(stdout) = child.stdout.take() {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(progress_msg) = parse_download_progress_line(&line) {
+                on_progress(progress_msg);
+            }
+        }
+    }
+
+    let status = child.wait().await.map_err(|err| {
+        let msg = format!("Falha ao aguardar término do download no yt-dlp: {err}");
+        logger::error(&msg);
+        msg
+    })?;
+
+    let stderr_text = match stderr_handle {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if !status.success() {
+        logger::error(&format!(
+            "Download yt-dlp falhou (status={:?}, target='{}'):\n{}",
+            status.code(),
+            trimmed_url,
+            stderr_text.trim()
+        ));
+        return Err(classify_ytdlp_error(status.code(), &stderr_text));
+    }
+
+    logger::info(&format!(
+        "Download concluído com sucesso em '{}'",
+        target_dir.display()
+    ));
+    Ok(target_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -948,5 +1108,31 @@ mod tests {
             playlists[1].url,
             "https://music.youtube.com/playlist?list=PLxyz123"
         );
+    }
+
+    #[test]
+    fn builds_download_args_with_bestaudio_and_output_template() {
+        let args = build_download_args(
+            &CookiesMode::File(PathBuf::from("cookies.txt")),
+            "https://music.youtube.com/playlist?list=PL123",
+            "C:/Users/test/Music/ytm-lite/Mix/%(playlist_index)02d - %(title)s.%(ext)s",
+        );
+        assert!(args.windows(2).any(|w| w == ["-f", "bestaudio"]));
+        assert!(args.contains(&"--yes-playlist".to_string()));
+        assert!(args.contains(&"--no-overwrites".to_string()));
+        assert!(args.contains(&"--cookies".to_string()));
+    }
+
+    #[test]
+    fn parses_download_progress_lines() {
+        assert_eq!(
+            parse_download_progress_line("[download] Downloading item 3 of 12"),
+            Some("Baixando faixa 3 of 12...".to_string())
+        );
+        assert!(
+            parse_download_progress_line("[download]  45.2% of ~3.50MiB at 1.20MiB/s")
+                .is_some()
+        );
+        assert_eq!(parse_download_progress_line("[youtube] Extracting URL"), None);
     }
 }

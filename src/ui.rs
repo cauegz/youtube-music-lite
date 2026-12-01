@@ -13,6 +13,7 @@ use crate::models::{
 enum ActiveTab {
     Playlists,
     Tracks,
+    Downloads,
     Search,
 }
 
@@ -127,6 +128,7 @@ pub struct YtmLiteApp {
     // Dados carregados
     playlists: Vec<Playlist>,
     selected_playlist_idx: Option<usize>,
+    downloaded_tracks: Vec<Track>,
     search_results: Vec<Track>,
     active_tab: ActiveTab,
 
@@ -143,6 +145,7 @@ pub struct YtmLiteApp {
     // Feedback não-bloqueante
     busy: bool,
     busy_message: Option<String>,
+    status_notice: Option<String>,
     status_error: Option<String>,
     startup_notice: Option<String>,
     shutdown_sent: bool,
@@ -155,6 +158,7 @@ impl YtmLiteApp {
         ui_rx: UnboundedReceiver<UiEvent>,
         config: &AppConfig,
         cache: &AppCache,
+        downloaded_tracks: Vec<Track>,
         startup_notice: Option<String>,
     ) -> Self {
         let mut playlists = cache.library_playlists.clone();
@@ -184,6 +188,7 @@ impl YtmLiteApp {
             manual_url_input: String::new(),
             playlists,
             selected_playlist_idx,
+            downloaded_tracks,
             search_results: Vec::new(),
             active_tab: ActiveTab::Playlists,
             current_track: None,
@@ -196,6 +201,7 @@ impl YtmLiteApp {
             repeat_mode: config.repeat_mode,
             busy: false,
             busy_message: None,
+            status_notice: None,
             status_error: None,
             startup_notice,
             shutdown_sent: false,
@@ -279,7 +285,10 @@ impl YtmLiteApp {
                     self.active_tab = ActiveTab::Search;
                     self.status_error = None;
                 }
-                UiEvent::PlaybackStarted { track, index: _ } => {
+                UiEvent::DownloadsLoaded(tracks) => {
+                    self.downloaded_tracks = tracks;
+                }
+                UiEvent::PlaybackStarted { track } => {
                     self.duration_secs = track.duration_secs.unwrap_or(0.0);
                     self.position_secs = 0.0;
                     self.seek_preview = None;
@@ -308,6 +317,10 @@ impl YtmLiteApp {
                 UiEvent::BusyStateChanged { busy, message } => {
                     self.busy = busy;
                     self.busy_message = message;
+                }
+                UiEvent::Notice(msg) => {
+                    self.status_notice = Some(msg);
+                    self.status_error = None;
                 }
                 UiEvent::Error(err) => {
                     self.status_error = Some(err);
@@ -406,6 +419,13 @@ impl YtmLiteApp {
                     ui.colored_label(egui::Color32::from_rgb(240, 100, 100), err);
                     if ui.small_button("×").clicked() {
                         self.status_error = None;
+                    }
+                });
+            } else if let Some(notice) = self.status_notice.clone() {
+                ui.horizontal(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(110, 210, 130), notice);
+                    if ui.small_button("×").clicked() {
+                        self.status_notice = None;
                     }
                 });
             } else if let Some(notice) = self.startup_notice.clone() {
@@ -550,6 +570,11 @@ impl YtmLiteApp {
                 );
                 ui.selectable_value(
                     &mut self.active_tab,
+                    ActiveTab::Downloads,
+                    format!("Baixadas ({})", self.downloaded_tracks.len()),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
                     ActiveTab::Search,
                     format!("Busca YTM ({})", self.search_results.len()),
                 );
@@ -559,6 +584,7 @@ impl YtmLiteApp {
             match self.active_tab {
                 ActiveTab::Playlists => self.render_playlists_tab(ui),
                 ActiveTab::Tracks => self.render_tracks_tab(ui),
+                ActiveTab::Downloads => self.render_downloads_tab(ui),
                 ActiveTab::Search => self.render_search_tab(ui),
             }
         });
@@ -644,8 +670,17 @@ impl YtmLiteApp {
                 .clicked()
             {
                 self.send_cmd(AppCommand::LoadPlaylist {
-                    url: playlist_url,
+                    url: playlist_url.clone(),
                     is_manual: playlist_is_manual,
+                });
+            }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Baixar"))
+                .clicked()
+            {
+                self.send_cmd(AppCommand::DownloadPlaylist {
+                    url: playlist_url,
+                    title: playlist_title.clone(),
                 });
             }
         });
@@ -657,6 +692,24 @@ impl YtmLiteApp {
         }
 
         self.render_track_list(ui, &all_tracks);
+    }
+
+    fn render_downloads_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Músicas Baixadas").strong());
+            if ui.button("Atualizar").clicked() {
+                self.send_cmd(AppCommand::RefreshDownloads);
+            }
+        });
+        ui.add_space(4.0);
+
+        if self.downloaded_tracks.is_empty() {
+            ui.label("Nenhuma música baixada encontrada em Music/ytm-lite.");
+            return;
+        }
+
+        let tracks = self.downloaded_tracks.clone();
+        self.render_track_list(ui, &tracks);
     }
 
     fn render_search_tab(&mut self, ui: &mut egui::Ui) {
@@ -688,7 +741,7 @@ impl YtmLiteApp {
             .map(|(idx, _)| idx)
             .collect();
 
-        let current_id = self.current_track.as_ref().map(|t| t.id.as_str());
+        let current_track = self.current_track.as_ref();
         let row_height = 28.0;
         let mut play_index: Option<usize> = None;
 
@@ -698,7 +751,15 @@ impl YtmLiteApp {
                 for row in range {
                     let original_idx = filtered_indices[row];
                     let track = &source_tracks[original_idx];
-                    let is_current = current_id == Some(track.id.as_str());
+                    let is_current = current_track
+                        .map(|cur| {
+                            if !cur.id.is_empty() && !track.id.is_empty() {
+                                cur.id == track.id
+                            } else {
+                                cur.title == track.title
+                            }
+                        })
+                        .unwrap_or(false);
                     let artist_text = track.artist.as_deref().unwrap_or("Desconhecido");
                     let dur_text = track.formatted_duration();
                     let label = format!("{} — {}  [{}]", track.title, artist_text, dur_text);
