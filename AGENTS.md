@@ -2,7 +2,7 @@
 
 ## 1. Visão Geral e Objetivo do Projeto
 - **Propósito:** Player de áudio desktop ultraleve para **Windows e Linux** focado em reproduzir playlists privadas e públicas do YouTube Music Premium sem uso de navegador web.
-- **Orçamento de Recursos:** O consumo total de RAM (processo GUI Rust + processo filho `mpv`) deve permanecer abaixo de **45 MB** em reprodução contínua.
+- **Orçamento de Recursos:** O consumo total de RAM (processo GUI Rust + processo filho `mpv`) deve ter como meta permanecer próximo de **45 MB** em reprodução contínua (sendo aceitável exceder levemente esse limite quando necessário para manter listas de playlists, cache e busca).
 - **Plataformas Alvo:** Windows 10/11 (`x86_64-pc-windows-msvc`) e Linux (`x86_64-unknown-linux-gnu`, Wayland e X11).
 
 ## 2. Stack Tecnológica Obrigatória
@@ -14,11 +14,12 @@
 
 ## 3. Arquitetura de Módulos
 Mantenha a separação estrita de responsabilidades em `src/`:
-- `src/main.rs`: Inicialização do runtime `tokio`, configuração da janela `eframe` (tamanho compacto padrão `420x620`, tema escuro) e loop principal de renderização.
+- `src/main.rs`: Inicialização do runtime `tokio`, configuração da janela `eframe` (tamanho compacto padrão `500x660` redimensionável, tema escuro) e loop principal de renderização.
 - `src/models.rs`: Structs de domínio (`Track`, `Playlist`, `PlayerState`, `AppCommand`, `UiEvent`) derivando `Serialize` e `Deserialize`.
-- `src/ytdlp.rs`: Wrapper assíncrono para invocar `yt-dlp` e fazer o parse do JSON retornado (`--flat-playlist --dump-single-json`).
+- `src/config.rs`: Descoberta de binários (`mpv`/`yt-dlp`), resolução de caminhos (`config.json` portátil ou diretório do SO) e cache local de playlists/faixas.
+- `src/ytdlp.rs`: Wrapper assíncrono para invocar `yt-dlp` e fazer o parse do JSON retornado (`--flat-playlist --dump-single-json`) para biblioteca, playlists e busca.
 - `src/mpv.rs`: Gerenciador multiplataforma do ciclo de vida do processo `mpv` e cliente assíncrono de leitura/escrita no canal IPC.
-- `src/ui.rs`: Componentes visuais do `egui` (barra de URL da playlist, seletor de `cookies.txt` ou navegador no Linux, lista virtualizada de faixas e barra inferior de transporte/volume).
+- `src/ui.rs`: Componentes visuais do `egui`: navegação entre playlists do usuário e faixas/busca, campo de pesquisa (filtro local + busca no YouTube Music), seletor de `cookies.txt` (ou navegador no Linux), lista virtualizada e player fixo no rodapé com a música atual, transporte, shuffle/repeat e volume.
 
 ## 4. Regras Multiplataforma (Invariantes)
 1. **Ocultação de Janelas de Console (Apenas Windows):**
