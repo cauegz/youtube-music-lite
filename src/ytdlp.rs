@@ -1,15 +1,21 @@
 //! Wrapper assíncrono do `yt-dlp` para biblioteca, playlists, busca e cache (Parte 3).
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config;
+use crate::logger;
 use crate::models::{AppCache, CookiesMode, Playlist, Track};
 
-const YTM_LIBRARY_PLAYLISTS_URL: &str = "https://music.youtube.com/library/playlists";
+const YTM_ORIGIN: &str = "https://music.youtube.com";
+const YTM_INNERTUBE_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const SEARCH_LIMIT: usize = 15;
 
 #[cfg(windows)]
@@ -49,10 +55,14 @@ pub fn build_ytdlp_args(cookies: &CookiesMode, target: &str) -> Vec<String> {
 
     match cookies {
         CookiesMode::File(path) => {
+            args.push("--extractor-args".to_string());
+            args.push("youtubetab:skip=authcheck".to_string());
             args.push("--cookies".to_string());
             args.push(path.to_string_lossy().into_owned());
         }
         CookiesMode::Browser(browser) => {
+            args.push("--extractor-args".to_string());
+            args.push("youtubetab:skip=authcheck".to_string());
             args.push("--cookies-from-browser".to_string());
             args.push(browser.clone());
         }
@@ -66,16 +76,34 @@ pub fn build_ytdlp_args(cookies: &CookiesMode, target: &str) -> Vec<String> {
 /// Classifica o erro retornado pelo `yt-dlp` em uma mensagem amigável para a barra de status.
 pub fn classify_ytdlp_error(status_code: Option<i32>, stderr: &str) -> String {
     let lower = stderr.to_lowercase();
+    let last_line = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("erro desconhecido");
+    let truncated: String = last_line.chars().take(180).collect();
+
+    if lower.contains("does not look like a netscape") {
+        return "Formato de cookies.txt inválido: exporte no formato Netscape HTTP Cookie File."
+            .to_string();
+    }
+
+    if lower.contains("no such file")
+        || lower.contains("cannot find the path")
+        || lower.contains("file not found")
+    {
+        return format!("Arquivo não encontrado: {truncated}");
+    }
 
     if lower.contains("sign in")
         || lower.contains("confirm you're not a bot")
-        || lower.contains("cookies")
         || lower.contains("authentication")
         || lower.contains("http error 401")
         || lower.contains("http error 403")
     {
-        return "Erro de autenticação no yt-dlp: verifique se o arquivo cookies.txt é válido e não expirou."
-            .to_string();
+        return format!(
+            "Erro de autenticação no yt-dlp (cookies inválidos/expirados): {truncated}"
+        );
     }
 
     if lower.contains("private playlist") || lower.contains("this playlist is private") {
@@ -91,13 +119,6 @@ pub fn classify_ytdlp_error(status_code: Option<i32>, stderr: &str) -> String {
         return "Erro de rede ao consultar o YouTube Music.".to_string();
     }
 
-    let last_line = stderr
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .unwrap_or("erro desconhecido");
-
-    let truncated: String = last_line.chars().take(180).collect();
     match status_code {
         Some(code) => format!("yt-dlp falhou (código {code}): {truncated}"),
         None => format!("yt-dlp falhou: {truncated}"),
@@ -232,7 +253,22 @@ async fn run_ytdlp_raw(
     cookies: &CookiesMode,
     target: &str,
 ) -> Result<String, String> {
+    if let CookiesMode::File(path) = cookies
+        && !path.exists()
+    {
+        let msg = format!("Arquivo de cookies não encontrado em '{}'.", path.display());
+        logger::error(&msg);
+        return Err(msg);
+    }
+
     let args = build_ytdlp_args(cookies, target);
+    logger::info(&format!(
+        "Executando yt-dlp: path='{}' target='{}' cookies={:?}",
+        ytdlp_path.display(),
+        target,
+        cookies
+    ));
+
     let mut cmd = Command::new(ytdlp_path);
     cmd.args(&args);
 
@@ -240,34 +276,365 @@ async fn run_ytdlp_raw(
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let output = cmd.output().await.map_err(|err| {
-        format!(
+        let msg = format!(
             "Não foi possível executar o yt-dlp em '{}': {err}",
             ytdlp_path.display()
-        )
+        );
+        logger::error(&msg);
+        msg
     })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        logger::error(&format!(
+            "yt-dlp falhou (status={:?}, target='{}'):\n{}",
+            output.status.code(),
+            target,
+            stderr.trim()
+        ));
         return Err(classify_ytdlp_error(output.status.code(), &stderr));
     }
 
-    String::from_utf8(output.stdout)
-        .map_err(|err| format!("Saída do yt-dlp não está em UTF-8 válido: {err}"))
+    String::from_utf8(output.stdout).map_err(|err| {
+        let msg = format!("Saída do yt-dlp não está em UTF-8 válido: {err}");
+        logger::error(&msg);
+        msg
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCookies {
+    cookie_header: String,
+    sapisid: Option<String>,
+}
+
+fn parse_netscape_cookies(content: &str) -> Result<ParsedCookies, String> {
+    let mut pairs = Vec::new();
+    let mut sapisid = None;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let line = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+            rest
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            trimmed
+        };
+
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+
+        let domain = cols[0].trim().to_ascii_lowercase();
+        let name = cols[5].trim();
+        let value = cols[6].trim();
+
+        if name.is_empty() {
+            continue;
+        }
+
+        if domain.ends_with("youtube.com") || domain.ends_with("google.com") {
+            if matches!(
+                name,
+                "SAPISID" | "__Secure-3PAPISID" | "__Secure-1PAPISID"
+            ) {
+                sapisid = Some(value.to_string());
+            }
+            pairs.push(format!("{name}={value}"));
+        }
+    }
+
+    if pairs.is_empty() {
+        return Err(
+            "Nenhum cookie do youtube.com encontrado no arquivo cookies.txt.".to_string(),
+        );
+    }
+
+    Ok(ParsedCookies {
+        cookie_header: pairs.join("; "),
+        sapisid,
+    })
+}
+
+/// Calcula o digest SHA-1 em hexadecimal minúsculo (RFC 3174) sem dependências externas.
+pub fn sha1_hex(input: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (input.len() as u64) * 8;
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+fn build_sapisidhash(sapisid: &str, origin: &str, ts: u64) -> String {
+    let payload = format!("{ts} {sapisid} {origin}");
+    let digest = sha1_hex(payload.as_bytes());
+    format!("SAPISIDHASH {ts}_{digest}")
+}
+
+fn extract_runs_text(val: &Value) -> Option<String> {
+    if let Some(simple) = val.get("simpleText").and_then(Value::as_str) {
+        let trimmed = simple.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let runs = val.get("runs")?.as_array()?;
+    let mut joined = String::new();
+    for run in runs {
+        if let Some(text) = run.get("text").and_then(Value::as_str) {
+            joined.push_str(text);
+        }
+    }
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn collect_innertube_playlists(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<Playlist>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("musicTwoRowItemRenderer")
+                && let Some(browse_id) = renderer
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                && let Some(playlist_id) = browse_id.strip_prefix("VL")
+                && !playlist_id.is_empty()
+                && seen.insert(playlist_id.to_string())
+            {
+                let title = renderer
+                    .get("title")
+                    .and_then(extract_runs_text)
+                    .unwrap_or_else(|| "Playlist sem título".to_string());
+                out.push(Playlist {
+                    id: playlist_id.to_string(),
+                    title,
+                    url: format!("https://music.youtube.com/playlist?list={playlist_id}"),
+                    is_manual: false,
+                    tracks: Vec::new(),
+                });
+            }
+
+            for child in map.values() {
+                collect_innertube_playlists(child, seen, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_innertube_playlists(item, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Faz o parse do JSON da API InnerTube (`FEmusic_liked_playlists`) em `Vec<Playlist>`.
+pub fn parse_innertube_library_json(json: &str) -> Result<Vec<Playlist>, String> {
+    let parsed: Value = serde_json::from_str(json)
+        .map_err(|err| format!("Falha ao interpretar JSON da biblioteca do YouTube Music: {err}"))?;
+
+    let mut seen = HashSet::new();
+    let mut playlists = Vec::new();
+    collect_innertube_playlists(&parsed, &mut seen, &mut playlists);
+    Ok(playlists)
+}
+
+fn escape_curl_config_value(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+async fn fetch_user_library_innertube(cookies_path: &Path) -> Result<Vec<Playlist>, String> {
+    if !cookies_path.exists() {
+        let msg = format!(
+            "Arquivo de cookies não encontrado em '{}'.",
+            cookies_path.display()
+        );
+        logger::error(&msg);
+        return Err(msg);
+    }
+
+    let cookie_content = std::fs::read_to_string(cookies_path).map_err(|err| {
+        let msg = format!(
+            "Não foi possível ler o arquivo de cookies '{}': {err}",
+            cookies_path.display()
+        );
+        logger::error(&msg);
+        msg
+    })?;
+
+    let parsed = parse_netscape_cookies(&cookie_content)?;
+    let sapisid = parsed.sapisid.as_deref().ok_or_else(|| {
+        let msg = "Cookie SAPISID/__Secure-3PAPISID ausente no cookies.txt. Exporte os cookies novamente estando logado em music.youtube.com.".to_string();
+        logger::error(&msg);
+        msg
+    })?;
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let auth_header = build_sapisidhash(sapisid, YTM_ORIGIN, ts);
+
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20241127.01.00"
+            }
+        },
+        "browseId": "FEmusic_liked_playlists"
+    })
+    .to_string();
+
+    let curl_config = format!(
+        "url = \"{YTM_INNERTUBE_BROWSE_URL}\"\n\
+         request = \"POST\"\n\
+         header = \"Content-Type: application/json\"\n\
+         header = \"Origin: {YTM_ORIGIN}\"\n\
+         header = \"Referer: {YTM_ORIGIN}/library/playlists\"\n\
+         header = \"X-Origin: {YTM_ORIGIN}\"\n\
+         header = \"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\"\n\
+         header = \"Authorization: {auth}\"\n\
+         header = \"Cookie: {cookie}\"\n\
+         data-raw = \"{data}\"\n",
+        auth = escape_curl_config_value(&auth_header),
+        cookie = escape_curl_config_value(&parsed.cookie_header),
+        data = escape_curl_config_value(&body),
+    );
+
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    logger::info(&format!(
+        "Consultando biblioteca via InnerTube ({curl_bin}) usando '{}'",
+        cookies_path.display()
+    ));
+
+    let mut cmd = Command::new(curl_bin);
+    cmd.args(["--silent", "--show-error", "--fail-with-body", "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        let msg = format!("Não foi possível executar '{curl_bin}' para sincronizar biblioteca: {err}");
+        logger::error(&msg);
+        msg
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(curl_config.as_bytes()).await.map_err(|err| {
+            let msg = format!("Falha ao enviar requisição para '{curl_bin}': {err}");
+            logger::error(&msg);
+            msg
+        })?;
+    }
+
+    let output = child.wait_with_output().await.map_err(|err| {
+        let msg = format!("Falha ao aguardar resposta de '{curl_bin}': {err}");
+        logger::error(&msg);
+        msg
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        logger::error(&format!(
+            "InnerTube falhou (status={:?}): {}",
+            output.status.code(),
+            stderr.trim()
+        ));
+        return Err(format!(
+            "Falha ao consultar biblioteca do YouTube Music: {}",
+            stderr.trim()
+        ));
+    }
+
+    let json = String::from_utf8(output.stdout).map_err(|err| {
+        let msg = format!("Resposta InnerTube não está em UTF-8 válido: {err}");
+        logger::error(&msg);
+        msg
+    })?;
+
+    let playlists = parse_innertube_library_json(&json)?;
+    logger::info(&format!(
+        "Biblioteca sincronizada via InnerTube: {} playlists encontradas.",
+        playlists.len()
+    ));
+    Ok(playlists)
 }
 
 /// Busca as playlists da biblioteca privada do usuário no YouTube Music.
 pub async fn fetch_user_library(
-    ytdlp_path: &Path,
+    _ytdlp_path: &Path,
     cookies: &CookiesMode,
 ) -> Result<Vec<Playlist>, String> {
-    if matches!(cookies, CookiesMode::None) {
-        return Err(
+    match cookies {
+        CookiesMode::File(path) => fetch_user_library_innertube(path).await,
+        CookiesMode::Browser(_) => Err(
+            "A sincronização completa da biblioteca requer um arquivo cookies.txt; você ainda pode carregar playlists por URL."
+                .to_string(),
+        ),
+        CookiesMode::None => Err(
             "Configure um arquivo cookies.txt para sincronizar sua biblioteca privada.".to_string(),
-        );
+        ),
     }
-
-    let json = run_ytdlp_raw(ytdlp_path, cookies, YTM_LIBRARY_PLAYLISTS_URL).await?;
-    parse_library_json(&json)
 }
 
 /// Carrega os metadados e a lista de faixas de uma playlist do YouTube Music.
@@ -341,6 +708,8 @@ mod tests {
                 "--flat-playlist",
                 "--dump-single-json",
                 "--no-warnings",
+                "--extractor-args",
+                "youtubetab:skip=authcheck",
                 "--cookies",
                 "C:/temp/cookies.txt",
                 "https://music.youtube.com/playlist?list=PL123",
@@ -355,6 +724,8 @@ mod tests {
                 "--flat-playlist",
                 "--dump-single-json",
                 "--no-warnings",
+                "--extractor-args",
+                "youtubetab:skip=authcheck",
                 "--cookies-from-browser",
                 "firefox",
                 "ytsearch15:lofi",
@@ -494,5 +865,88 @@ mod tests {
         let generic_err = classify_ytdlp_error(Some(2), "WARNING: algo\nERROR: Formato inválido");
         assert!(generic_err.contains("código 2"));
         assert!(generic_err.contains("Formato inválido"));
+    }
+
+    #[test]
+    fn sha1_matches_rfc3174_vectors() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            sha1_hex(b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+    }
+
+    #[test]
+    fn parses_netscape_cookies_including_httponly() {
+        let content = "\
+# Netscape HTTP Cookie File
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tabcdef/123
+#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\txyz987
+.example.com\tTRUE\t/\tFALSE\t2147483647\tOTHER\tignore
+";
+        let parsed = parse_netscape_cookies(content).expect("cookies devem fazer parse");
+        assert_eq!(parsed.sapisid.as_deref(), Some("abcdef/123"));
+        assert!(parsed.cookie_header.contains("SAPISID=abcdef/123"));
+        assert!(parsed.cookie_header.contains("SID=xyz987"));
+        assert!(!parsed.cookie_header.contains("OTHER=ignore"));
+    }
+
+    #[test]
+    fn parses_innertube_library_response() {
+        let payload = r#"{
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "gridRenderer": {
+                                            "items": [
+                                                {
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Liked Music" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "VLLM" }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Minha Privada" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "VLPLxyz123" }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Minha Privada" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "VLPLxyz123" }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        }"#;
+
+        let playlists =
+            parse_innertube_library_json(payload).expect("innertube JSON deve fazer parse");
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].id, "LM");
+        assert_eq!(playlists[0].title, "Liked Music");
+        assert_eq!(playlists[1].id, "PLxyz123");
+        assert_eq!(
+            playlists[1].url,
+            "https://music.youtube.com/playlist?list=PLxyz123"
+        );
     }
 }
