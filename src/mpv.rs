@@ -9,6 +9,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::logger;
 use crate::models::CookiesMode;
 
 #[cfg(windows)]
@@ -171,6 +172,13 @@ impl MpvManager {
         }
 
         let args = build_mpv_args(IPC_PATH, cookies, volume, self.ytdlp_path.as_deref());
+        logger::info(&format!(
+            "Iniciando mpv: path='{}' ipc='{}' cookies={:?} volume={:.0}",
+            self.mpv_path.display(),
+            IPC_PATH,
+            cookies,
+            volume
+        ));
         let mut cmd = Command::new(&self.mpv_path);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -183,15 +191,18 @@ impl MpvManager {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            format!(
+            let msg = format!(
                 "Falha ao iniciar processo mpv em '{}': {e}",
                 self.mpv_path.display()
-            )
+            );
+            logger::error(&msg);
+            msg
         })?;
 
         let stream = match connect_ipc_with_retry(&mut child).await {
             Ok(stream) => stream,
             Err(err) => {
+                logger::error(&format!("Falha ao conectar IPC do mpv: {err}"));
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 return Err(err);
@@ -285,6 +296,7 @@ pub fn build_mpv_args(
 ) -> Vec<String> {
     let clamped_volume = volume.clamp(0.0, 100.0);
     let mut args = vec![
+        "--no-config".to_string(),
         "--no-video".to_string(),
         "--idle=yes".to_string(),
         "--ytdl-format=bestaudio".to_string(),
@@ -292,18 +304,20 @@ pub fn build_mpv_args(
         format!("--volume={clamped_volume:.0}"),
     ];
 
+    let mut raw_opts = vec!["no-playlist=".to_string()];
     match cookies {
         CookiesMode::File(path) => {
-            args.push(format!("--ytdl-raw-options=cookies={}", path.to_string_lossy()));
+            raw_opts.push(format!("cookies={}", path.to_string_lossy()));
         }
         CookiesMode::Browser(browser) => {
             #[cfg(unix)]
-            args.push(format!("--ytdl-raw-options=cookies-from-browser={browser}"));
+            raw_opts.push(format!("cookies-from-browser={browser}"));
             #[cfg(not(unix))]
             let _ = browser;
         }
         CookiesMode::None => {}
     }
+    args.push(format!("--ytdl-raw-options={}", raw_opts.join(",")));
 
     if let Some(path) = ytdlp_path {
         args.push(format!(
@@ -409,12 +423,13 @@ mod tests {
             120.0,
             None,
         );
+        assert!(args_none.contains(&"--no-config".to_string()));
         assert!(args_none.contains(&"--no-video".to_string()));
         assert!(args_none.contains(&"--idle=yes".to_string()));
         assert!(args_none.contains(&"--ytdl-format=bestaudio".to_string()));
         assert!(args_none.contains(&r"--input-ipc-server=\\.\pipe\ytm_lite_ipc".to_string()));
         assert!(args_none.contains(&"--volume=100".to_string()));
-        assert!(!args_none.iter().any(|a| a.starts_with("--ytdl-raw-options=")));
+        assert!(args_none.contains(&"--ytdl-raw-options=no-playlist=".to_string()));
 
         let args_file = build_mpv_args(
             "/tmp/ytm_lite_ipc.sock",
@@ -423,7 +438,9 @@ mod tests {
             Some(Path::new("/usr/local/bin/yt-dlp")),
         );
         assert!(args_file.contains(&"--volume=45".to_string()));
-        assert!(args_file.contains(&"--ytdl-raw-options=cookies=/tmp/cookies.txt".to_string()));
+        assert!(
+            args_file.contains(&"--ytdl-raw-options=no-playlist=,cookies=/tmp/cookies.txt".to_string())
+        );
         assert!(args_file.contains(&"--script-opts=ytdl_hook-ytdl_path=/usr/local/bin/yt-dlp".to_string()));
 
         #[cfg(unix)]
@@ -435,7 +452,9 @@ mod tests {
                 None,
             );
             assert!(
-                args_browser.contains(&"--ytdl-raw-options=cookies-from-browser=firefox".to_string())
+                args_browser.contains(
+                    &"--ytdl-raw-options=no-playlist=,cookies-from-browser=firefox".to_string()
+                )
             );
         }
     }
