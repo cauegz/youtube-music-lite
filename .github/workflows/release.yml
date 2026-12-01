@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release (ex: v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar dependencias de sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compilar release
+        run: cargo build --release
+
+      - name: Empacotar binario Linux
+        run: tar -czf ytm-lite-linux-x86_64.tar.gz -C target/release ytm-lite
+
+      - name: Publicar asset Linux na Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "YTM-Lite $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" ytm-lite-linux-x86_64.tar.gz --clobber
+
+  build-windows:
+    name: Build Windows (x64 Installer)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compilar release
+        run: cargo build --release
+
+      - name: Instalar Inno Setup e gerar instalador
+        shell: pwsh
+        run: |
+          choco install innosetup -y
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc packaging\windows\ytm-lite.iss
+
+      - name: Publicar instalador Windows na Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          if (-not (gh release view $tag 2>$null)) {
+            gh release create $tag --title "YTM-Lite $tag" --generate-notes
+          }
+          gh release upload $tag target\installer\ytm-lite-setup-*.exe --clobber
