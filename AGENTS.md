@@ -14,12 +14,14 @@
 
 ## 3. Arquitetura de Módulos
 Mantenha a separação estrita de responsabilidades em `src/`:
-- `src/main.rs`: Inicialização do runtime `tokio`, configuração da janela `eframe` (tamanho compacto padrão `500x660` redimensionável, tema escuro) e loop principal de renderização.
-- `src/models.rs`: Structs de domínio (`Track`, `Playlist`, `PlayerState`, `AppCommand`, `UiEvent`) derivando `Serialize` e `Deserialize`.
-- `src/config.rs`: Descoberta de binários (`mpv`/`yt-dlp`), resolução de caminhos (`config.json` portátil ou diretório do SO) e cache local de playlists/faixas.
-- `src/ytdlp.rs`: Wrapper assíncrono para invocar `yt-dlp` e fazer o parse do JSON retornado (`--flat-playlist --dump-single-json`) para biblioteca, playlists e busca.
+- `build.rs`: Incorporação do ícone da aplicação (`assets/ytm-lite.ico`) no executável Windows via `winresource`.
+- `src/main.rs`: Inicialização do runtime `tokio`, configuração da janela `eframe` (tamanho compacto padrão `500x660` redimensionável, ícone da janela) e loop principal de renderização/orquestração do backend.
+- `src/models.rs`: Structs de domínio (`Track`, `Playlist`, `AppConfig`, `AppCache`, `AppCommand`, `UiEvent`) derivando `Serialize` e `Deserialize`.
+- `src/config.rs`: Descoberta de binários (`mpv`/`yt-dlp`), autodetecção de `cookies.txt`, resolução de caminhos (`config.json` portátil ou diretório do SO), cache local de playlists/faixas e indexação de faixas baixadas em `Music/ytm-lite` (incluindo leitura de duração).
+- `src/logger.rs`: Registro de logs da aplicação em `ytm-lite.log` no diretório de dados com rotação automática.
+- `src/ytdlp.rs`: Wrapper assíncrono para invocar `yt-dlp` (`--flat-playlist --dump-single-json`) para biblioteca, playlists, busca e download de playlists (`bestaudio`) com relato de progresso.
 - `src/mpv.rs`: Gerenciador multiplataforma do ciclo de vida do processo `mpv` e cliente assíncrono de leitura/escrita no canal IPC.
-- `src/ui.rs`: Componentes visuais do `egui`: navegação entre playlists do usuário e faixas/busca, campo de pesquisa (filtro local + busca no YouTube Music), seletor de `cookies.txt` (ou navegador no Linux), lista virtualizada e player fixo no rodapé com a música atual, transporte, shuffle/repeat e volume.
+- `src/ui.rs`: Interface `egui` com tema escuro moderno e ícones vetoriais (`egui::Painter`), cabeçalho com gavetas retráteis (`Cookies` e `+ URL`), busca unificada (filtro local + busca no YouTube Music), abas segmentadas (`Playlists`, `Faixas`, `Baixadas`, `Busca`), listas virtualizadas e player fixo no rodapé com música atual, transporte, shuffle/repeat e volume.
 
 ## 4. Regras Multiplataforma (Invariantes)
 1. **Ocultação de Janelas de Console (Apenas Windows):**
