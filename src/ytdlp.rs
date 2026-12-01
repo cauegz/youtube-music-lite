@@ -110,6 +110,15 @@ pub fn classify_ytdlp_error(status_code: Option<i32>, stderr: &str) -> String {
         return "Playlist privada: configure cookies válidos para acessá-la.".to_string();
     }
 
+    if lower.contains("errno")
+        || lower.contains("oserror")
+        || lower.contains("invalid argument")
+        || lower.contains("permission denied")
+        || lower.contains("no space left")
+    {
+        return format!("Erro de sistema no yt-dlp: {truncated}");
+    }
+
     if lower.contains("failed to resolve")
         || lower.contains("unable to download")
         || lower.contains("urlerror")
@@ -272,7 +281,9 @@ async fn run_ytdlp_raw(
     ));
 
     let mut cmd = Command::new(ytdlp_path);
-    cmd.args(&args);
+    cmd.args(&args)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -744,6 +755,27 @@ pub fn parse_download_progress_line(line: &str) -> Option<String> {
     None
 }
 
+async fn read_lossy_progress_lines<R>(reader: R, mut on_progress: impl FnMut(String))
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw_line = Vec::new();
+    loop {
+        raw_line.clear();
+        match buf_reader.read_until(b'\n', &mut raw_line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&raw_line);
+                if let Some(progress_msg) = parse_download_progress_line(&line) {
+                    on_progress(progress_msg);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 /// Baixa uma playlist para `Music/ytm-lite/<playlist_title>` no formato `bestaudio` nativo.
 pub async fn download_playlist(
     ytdlp_path: &Path,
@@ -790,6 +822,9 @@ pub async fn download_playlist(
 
     let mut cmd = Command::new(ytdlp_path);
     cmd.args(&args)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -814,12 +849,7 @@ pub async fn download_playlist(
     });
 
     if let Some(stdout) = child.stdout.take() {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(progress_msg) = parse_download_progress_line(&line) {
-                on_progress(progress_msg);
-            }
-        }
+        read_lossy_progress_lines(stdout, &mut on_progress).await;
     }
 
     let status = child.wait().await.map_err(|err| {
@@ -1022,6 +1052,13 @@ mod tests {
         let private_err = classify_ytdlp_error(Some(1), "ERROR: This playlist is private.");
         assert!(private_err.contains("Playlist privada"));
 
+        let os_err = classify_ytdlp_error(
+            Some(120),
+            "ERROR: Unable to download video: [Errno 22] Invalid argument\nException ignored while flushing sys.stdout:\nOSError: [Errno 22] Invalid argument",
+        );
+        assert!(os_err.contains("Erro de sistema"));
+        assert!(os_err.contains("Invalid argument"));
+
         let generic_err = classify_ytdlp_error(Some(2), "WARNING: algo\nERROR: Formato inválido");
         assert!(generic_err.contains("código 2"));
         assert!(generic_err.contains("Formato inválido"));
@@ -1134,5 +1171,20 @@ mod tests {
                 .is_some()
         );
         assert_eq!(parse_download_progress_line("[youtube] Extracting URL"), None);
+    }
+
+    #[tokio::test]
+    async fn read_lossy_progress_lines_survives_non_utf8_bytes() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"[download] Destination: m\xe9dia.webm\n");
+        payload.extend_from_slice(b"[download] Downloading item 2 of 5\n");
+        payload.extend_from_slice(b"[download]  50.0% of ~2.00MiB at 1.00MiB/s\n");
+
+        let mut messages = Vec::new();
+        read_lossy_progress_lines(std::io::Cursor::new(payload), |msg| messages.push(msg)).await;
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0], "Baixando faixa 2 of 5...");
+        assert!(messages[1].starts_with("Baixando: 50.0%"));
     }
 }

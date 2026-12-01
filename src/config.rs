@@ -420,16 +420,303 @@ pub fn list_downloaded_tracks_in_dir(root_dir: &Path) -> Vec<crate::models::Trac
                 continue;
             };
             let (id, title) = parse_downloaded_filename(stem);
+            let duration_secs = parse_audio_duration_secs(&path);
             tracks.push(crate::models::Track {
                 id,
                 title,
                 artist: Some(folder_label.clone()),
-                duration_secs: None,
+                duration_secs,
             });
         }
     }
 
     tracks
+}
+
+/// Preenche `duration_secs` ausente nas faixas baixadas usando o cache de playlists.
+pub fn enrich_downloaded_tracks(tracks: &mut [crate::models::Track], cache: &AppCache) {
+    let mut durations_by_id = std::collections::HashMap::new();
+    for playlist in &cache.library_playlists {
+        for track in &playlist.tracks {
+            if !track.id.is_empty()
+                && let Some(dur) = track.duration_secs
+                && dur > 0.0
+            {
+                durations_by_id.entry(track.id.as_str()).or_insert(dur);
+            }
+        }
+    }
+
+    for track in tracks {
+        if track.duration_secs.is_none()
+            && !track.id.is_empty()
+            && let Some(&dur) = durations_by_id.get(track.id.as_str())
+        {
+            track.duration_secs = Some(dur);
+        }
+    }
+}
+
+fn parse_audio_duration_secs(path: &Path) -> Option<f64> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mut file = fs::File::open(path).ok()?;
+    match ext.as_str() {
+        "m4a" | "mp4" => parse_mp4_duration_secs(&mut file),
+        "webm" | "mkv" => parse_webm_duration_secs(&mut file),
+        _ => None,
+    }
+}
+
+fn parse_mp4_duration_secs<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Option<f64> {
+    use std::io::SeekFrom;
+
+    let end = reader.seek(SeekFrom::End(0)).ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    find_mp4_mvhd_duration(reader, 0, end, 0)
+}
+
+fn find_mp4_mvhd_duration<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    depth: u8,
+) -> Option<f64> {
+    use std::io::SeekFrom;
+
+    if depth > 4 {
+        return None;
+    }
+
+    let mut pos = start;
+    while pos + 8 <= end {
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        let mut header = [0u8; 8];
+        reader.read_exact(&mut header).ok()?;
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        let box_type = &header[4..8];
+
+        let (box_size, header_len) = if size32 == 1 {
+            if pos + 16 > end {
+                return None;
+            }
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).ok()?;
+            (u64::from_be_bytes(ext), 16u64)
+        } else if size32 == 0 {
+            (end - pos, 8u64)
+        } else {
+            (size32, 8u64)
+        };
+
+        if box_size < header_len || pos + box_size > end {
+            return None;
+        }
+
+        let payload_start = pos + header_len;
+        let box_end = pos + box_size;
+
+        if box_type == b"moov" {
+            if let Some(dur) = find_mp4_mvhd_duration(reader, payload_start, box_end, depth + 1) {
+                return Some(dur);
+            }
+        } else if box_type == b"mvhd" {
+            return parse_mvhd_box(reader, payload_start, box_end);
+        }
+
+        pos = box_end;
+    }
+    None
+}
+
+fn parse_mvhd_box<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> Option<f64> {
+    use std::io::SeekFrom;
+
+    reader.seek(SeekFrom::Start(start)).ok()?;
+    let len = end.checked_sub(start)?;
+    if len < 20 {
+        return None;
+    }
+    let mut head = [0u8; 4];
+    reader.read_exact(&mut head).ok()?;
+    let version = head[0];
+
+    match version {
+        0 => {
+            let mut buf = [0u8; 16];
+            reader.read_exact(&mut buf).ok()?;
+            let timescale = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]) as f64;
+            let duration = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]) as f64;
+            if timescale > 0.0 && duration > 0.0 {
+                Some(duration / timescale)
+            } else {
+                None
+            }
+        }
+        1 => {
+            if len < 32 {
+                return None;
+            }
+            let mut buf = [0u8; 28];
+            reader.read_exact(&mut buf).ok()?;
+            let timescale = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]) as f64;
+            let duration = u64::from_be_bytes([
+                buf[20], buf[21], buf[22], buf[23], buf[24], buf[25], buf[26], buf[27],
+            ]) as f64;
+            if timescale > 0.0 && duration > 0.0 {
+                Some(duration / timescale)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_webm_duration_secs<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Option<f64> {
+    use std::io::SeekFrom;
+
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = vec![0u8; 32 * 1024];
+    let n = reader.read(&mut buf).ok()?;
+    buf.truncate(n);
+    parse_webm_duration_from_slice(&buf)
+}
+
+fn parse_webm_duration_from_slice(data: &[u8]) -> Option<f64> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let (id, id_len) = read_ebml_id(&data[pos..])?;
+        pos += id_len;
+        let (size, size_len, unknown_size) = read_ebml_size(&data[pos..])?;
+        pos += size_len;
+
+        if id == 0x1853_8067 {
+            // Segment: desce para os filhos
+            let end = if unknown_size {
+                data.len()
+            } else {
+                pos.saturating_add(size as usize).min(data.len())
+            };
+            return parse_webm_segment(&data[pos..end]);
+        }
+
+        if unknown_size {
+            break;
+        }
+        pos = pos.checked_add(size as usize)?;
+    }
+    None
+}
+
+fn parse_webm_segment(data: &[u8]) -> Option<f64> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let (id, id_len) = read_ebml_id(&data[pos..])?;
+        pos += id_len;
+        let (size, size_len, unknown_size) = read_ebml_size(&data[pos..])?;
+        pos += size_len;
+
+        if id == 0x1549_A966 {
+            let end = if unknown_size {
+                data.len()
+            } else {
+                pos.saturating_add(size as usize).min(data.len())
+            };
+            return parse_webm_info(&data[pos..end]);
+        }
+
+        if unknown_size {
+            break;
+        }
+        pos = pos.checked_add(size as usize)?;
+    }
+    None
+}
+
+fn parse_webm_info(data: &[u8]) -> Option<f64> {
+    let mut pos = 0usize;
+    let mut timecode_scale: u64 = 1_000_000;
+    let mut raw_duration: Option<f64> = None;
+
+    while pos < data.len() {
+        let (id, id_len) = read_ebml_id(&data[pos..])?;
+        pos += id_len;
+        let (size, size_len, unknown_size) = read_ebml_size(&data[pos..])?;
+        pos += size_len;
+        if unknown_size {
+            break;
+        }
+        let elem_len = size as usize;
+        let end = pos.checked_add(elem_len)?;
+        if end > data.len() {
+            break;
+        }
+        let payload = &data[pos..end];
+        if id == 0x2AD7_B1 && !payload.is_empty() && payload.len() <= 8 {
+            let mut val = 0u64;
+            for &b in payload {
+                val = (val << 8) | (b as u64);
+            }
+            if val > 0 {
+                timecode_scale = val;
+            }
+        } else if id == 0x4489 {
+            raw_duration = match payload.len() {
+                4 => Some(f32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as f64),
+                8 => Some(f64::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                    payload[6], payload[7],
+                ])),
+                _ => None,
+            };
+        }
+        pos = end;
+    }
+
+    raw_duration
+        .filter(|d| *d > 0.0)
+        .map(|d| d * (timecode_scale as f64) / 1_000_000_000.0)
+}
+
+fn read_ebml_id(data: &[u8]) -> Option<(u32, usize)> {
+    let first = *data.first()?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || len > data.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in &data[..len] {
+        val = (val << 8) | (b as u32);
+    }
+    Some((val, len))
+}
+
+fn read_ebml_size(data: &[u8]) -> Option<(u64, usize, bool)> {
+    let first = *data.first()?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || len > data.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0 } else { 0xFFu8 >> len };
+    let mut val = (first & mask) as u64;
+    let mut all_ones = (first & mask) == mask;
+    for &b in &data[1..len] {
+        val = (val << 8) | (b as u64);
+        if b != 0xFF {
+            all_ones = false;
+        }
+    }
+    Some((val, len, all_ones))
 }
 
 fn resolve_music_base_dir(
@@ -676,5 +963,93 @@ mod tests {
         assert_eq!(tracks[0].artist.as_deref(), Some("Synthwave"));
         assert_eq!(tracks[1].id, "");
         assert_eq!(tracks[1].title, "Legacy Track");
+    }
+
+    #[test]
+    fn parses_mp4_mvhd_duration_secs() {
+        let mut mvhd = Vec::new();
+        mvhd.extend_from_slice(&28u32.to_be_bytes());
+        mvhd.extend_from_slice(b"mvhd");
+        mvhd.extend_from_slice(&[0u8; 4]); // version 0 + flags
+        mvhd.extend_from_slice(&[0u8; 8]); // creation/mod time
+        mvhd.extend_from_slice(&1000u32.to_be_bytes()); // timescale = 1000
+        mvhd.extend_from_slice(&185_500u32.to_be_bytes()); // duration = 185.5s
+
+        let mut moov = Vec::new();
+        moov.extend_from_slice(&((8 + mvhd.len()) as u32).to_be_bytes());
+        moov.extend_from_slice(b"moov");
+        moov.extend_from_slice(&mvhd);
+
+        let mut cursor = std::io::Cursor::new(moov);
+        let dur = parse_mp4_duration_secs(&mut cursor).expect("deve extrair duração MP4");
+        assert!((dur - 185.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn parses_webm_info_duration_secs() {
+        // Info: TimecodeScale(0x2AD7B1, 1_000_000) + Duration(0x4489, f64 212_000.0)
+        let mut info_payload = Vec::new();
+        info_payload.extend_from_slice(&[0x2A, 0xD7, 0xB1, 0x83]); // size 3
+        info_payload.extend_from_slice(&[0x0F, 0x42, 0x40]); // 1_000_000
+        info_payload.extend_from_slice(&[0x44, 0x89, 0x88]); // size 8
+        info_payload.extend_from_slice(&212_000.0f64.to_be_bytes());
+
+        let mut segment_payload = Vec::new();
+        segment_payload.extend_from_slice(&[0x15, 0x49, 0xA9, 0x66]); // Info ID
+        segment_payload.push(0x80 | (info_payload.len() as u8));
+        segment_payload.extend_from_slice(&info_payload);
+
+        let mut webm = Vec::new();
+        webm.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]); // Segment ID
+        webm.push(0x80 | (segment_payload.len() as u8));
+        webm.extend_from_slice(&segment_payload);
+
+        let dur = parse_webm_duration_from_slice(&webm).expect("deve extrair duração WebM");
+        assert!((dur - 212.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn enrich_downloaded_tracks_fills_missing_duration_from_cache() {
+        let mut downloaded = vec![
+            crate::models::Track {
+                id: "abc".to_string(),
+                title: "Musica A".to_string(),
+                artist: Some("legais".to_string()),
+                duration_secs: None,
+            },
+            crate::models::Track {
+                id: "def".to_string(),
+                title: "Musica B".to_string(),
+                artist: Some("legais".to_string()),
+                duration_secs: Some(99.0),
+            },
+        ];
+        let cache = AppCache {
+            library_playlists: vec![crate::models::Playlist {
+                id: "PL1".to_string(),
+                title: "legais".to_string(),
+                url: "https://music.youtube.com/playlist?list=PL1".to_string(),
+                is_manual: false,
+                tracks: vec![
+                    crate::models::Track {
+                        id: "abc".to_string(),
+                        title: "Musica A".to_string(),
+                        artist: Some("Artista".to_string()),
+                        duration_secs: Some(245.0),
+                    },
+                    crate::models::Track {
+                        id: "def".to_string(),
+                        title: "Musica B".to_string(),
+                        artist: Some("Artista".to_string()),
+                        duration_secs: Some(150.0),
+                    },
+                ],
+            }],
+            updated_at_epoch: None,
+        };
+
+        enrich_downloaded_tracks(&mut downloaded, &cache);
+        assert_eq!(downloaded[0].duration_secs, Some(245.0));
+        assert_eq!(downloaded[1].duration_secs, Some(99.0));
     }
 }

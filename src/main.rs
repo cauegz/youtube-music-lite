@@ -320,7 +320,8 @@ async fn backend_worker(
                         });
                     }
                     AppCommand::RefreshDownloads => {
-                        let tracks = config::list_downloaded_tracks();
+                        let mut tracks = config::list_downloaded_tracks();
+                        config::enrich_downloaded_tracks(&mut tracks, &state.cache);
                         emit_ui(&ui_tx, &ctx, UiEvent::DownloadsLoaded(tracks));
                     }
                     AppCommand::SearchYtm(query) => {
@@ -486,7 +487,8 @@ async fn backend_worker(
                     }
                     TaskResult::DownloadProgress(_) => {}
                     TaskResult::DownloadFinished(Ok(dir)) => {
-                        let tracks = config::list_downloaded_tracks();
+                        let mut tracks = config::list_downloaded_tracks();
+                        config::enrich_downloaded_tracks(&mut tracks, &state.cache);
                         emit_ui(&ui_tx, &ctx, UiEvent::DownloadsLoaded(tracks));
                         emit_ui(
                             &ui_tx,
@@ -677,7 +679,8 @@ fn main() -> eframe::Result {
         mpv_event_tx,
     );
 
-    let downloaded_tracks = config::list_downloaded_tracks();
+    let mut downloaded_tracks = config::list_downloaded_tracks();
+    config::enrich_downloaded_tracks(&mut downloaded_tracks, &cache);
     let app = YtmLiteApp::new(
         cmd_tx,
         ui_rx,
@@ -702,11 +705,16 @@ fn main() -> eframe::Result {
         rng_state: seed,
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([500.0, 660.0])
+        .with_min_inner_size([400.0, 520.0])
+        .with_resizable(true);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/ytm-lite.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([500.0, 660.0])
-            .with_min_inner_size([400.0, 520.0])
-            .with_resizable(true),
+        viewport,
         ..Default::default()
     };
 
@@ -714,7 +722,7 @@ fn main() -> eframe::Result {
         "YTM-Lite",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            ui::configure_theme(&cc.egui_ctx);
             let egui_ctx = cc.egui_ctx.clone();
             rt_handle.spawn(backend_worker(
                 backend_ctx,
@@ -792,5 +800,13 @@ mod tests {
             compute_prev_index(5, Some(0), &mut history, RepeatMode::All),
             Some(4)
         );
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_cleanly() {
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/ytm-lite.png"))
+            .expect("assets/ytm-lite.png deve ser um PNG válido");
+        assert!(icon.width > 0 && icon.height > 0);
+        assert!(!icon.rgba.is_empty());
     }
 }
